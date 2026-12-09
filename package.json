@@ -1,0 +1,25 @@
+{
+  "name": "mailforge",
+  "version": "0.1.0",
+  "private": true,
+  "description": "Self-hosted Cold Outreach, Email Warmup, and Deliverability Management System",
+  "scripts": {
+    "build": "pnpm -r build",
+    "test": "vitest run",
+    "test:watch": "vitest",
+    "typecheck": "pnpm -r typecheck",
+    "db:generate": "pnpm --filter @mailforge/database db:generate",
+    "db:migrate": "pnpm --filter @mailforge/database db:migrate",
+    "db:push": "pnpm --filter @mailforge/database db:push",
+    "db:validate": "pnpm --filter @mailforge/database db:validate"
+  },
+  "devDependencies": {
+    "typescript": "^5.7.2",
+    "vitest": "^2.1.8",
+    "@types/node": "^22.10.1"
+  },
+  "engines": {
+    "node": ">=20.0.0",
+    "pnpm": ">=9.0.0"
+  }
+}

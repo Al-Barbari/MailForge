@@ -1,0 +1,349 @@
+generator client {
+  provider = "prisma-client-js"
+}
+
+datasource db {
+  provider = "postgresql"
+  url      = env("DATABASE_URL")
+}
+
+// =============================================================================
+// Enums
+// =============================================================================
+
+enum MailboxProvider {
+  SMTP_IMAP
+  GOOGLE_OAUTH
+  MICROSOFT_OAUTH
+}
+
+enum AuthType {
+  PASSWORD
+  OAUTH2
+}
+
+enum MailboxStatus {
+  ACTIVE
+  PAUSED
+  ERROR
+  WARMING
+}
+
+enum CampaignStatus {
+  DRAFT
+  ACTIVE
+  PAUSED
+  COMPLETED
+}
+
+enum LeadStatus {
+  PENDING
+  IN_PROGRESS
+  REPLIED
+  BOUNCED
+  UNSUBSCRIBED
+  COMPLETED
+  PAUSED
+}
+
+enum ReplySentiment {
+  INTERESTED
+  NOT_INTERESTED
+  OUT_OF_OFFICE
+  UNSUBSCRIBE
+  NEUTRAL
+}
+
+enum EmailDirection {
+  OUTBOUND
+  INBOUND
+}
+
+enum EmailStatus {
+  QUEUED
+  SENT
+  FAILED
+  BOUNCED
+  REPLIED
+}
+
+enum BounceType {
+  HARD
+  SOFT
+}
+
+enum WarmupFolder {
+  INBOX
+  SPAM
+  UNKNOWN
+}
+
+enum SuppressionReason {
+  BOUNCE_HARD
+  UNSUBSCRIBE
+  MANUAL
+  SPAM_COMPLAINT
+}
+
+// =============================================================================
+// Models
+// =============================================================================
+
+model User {
+  id           String   @id @default(cuid())
+  email        String   @unique
+  passwordHash String
+  name         String?
+  role         String   @default("USER")
+  createdAt    DateTime @default(now())
+  updatedAt    DateTime @updatedAt
+
+  mailboxes       Mailbox[]
+  campaigns       Campaign[]
+  suppressionList SuppressionList[]
+}
+
+model Mailbox {
+  id          String          @id @default(cuid())
+  userId      String
+  email       String
+  displayName String?
+  domain      String
+  provider    MailboxProvider @default(SMTP_IMAP)
+  authType    AuthType        @default(PASSWORD)
+  status      MailboxStatus   @default(ACTIVE)
+  pauseReason String?
+
+  // SMTP Configuration
+  smtpHost          String
+  smtpPort          Int     @default(587)
+  smtpSecure        Boolean @default(false)
+  smtpUser          String
+  smtpPassEncrypted String?
+
+  // IMAP Configuration
+  imapHost          String
+  imapPort          Int     @default(993)
+  imapSecure        Boolean @default(true)
+  imapUser          String
+  imapPassEncrypted String?
+
+  // OAuth2 Vault (AES-256-GCM encrypted)
+  oauthAccessTokenEncrypted  String?
+  oauthRefreshTokenEncrypted String?
+  oauthTokenExpiresAt        DateTime?
+
+  // Sending Limits & Health
+  dailySendLimit  Int       @default(30)
+  sentTodayCount  Int       @default(0)
+  bounceRatePct   Float     @default(0)
+  dnsHealthScore  Int       @default(0)
+  lastDnsCheckAt  DateTime?
+  lastImapPollAt  DateTime?
+
+  // Warmup Configuration
+  warmupEnabled         Boolean @default(false)
+  warmupStartVolume     Int     @default(2)
+  warmupDailyIncrement  Int     @default(2)
+  warmupMaxCap          Int     @default(40)
+  warmupTargetReplyRate Float   @default(0.35)
+  warmupCurrentLimit    Int     @default(2)
+  warmupSentToday       Int     @default(0)
+  warmupSpamRatePct     Float   @default(0)
+
+  createdAt DateTime @default(now())
+  updatedAt DateTime @updatedAt
+
+  user               User              @relation(fields: [userId], references: [id], onDelete: Cascade)
+  dnsChecks          DnsCheck[]
+  campaignMailboxes  CampaignMailbox[]
+  emailLogs          EmailLog[]
+  warmupSentLogs     WarmupLog[]       @relation("WarmupSender")
+  warmupReceivedLogs WarmupLog[]       @relation("WarmupReceiver")
+
+  @@unique([userId, email])
+  @@index([domain])
+  @@index([status, warmupEnabled])
+}
+
+model DnsCheck {
+  id        String   @id @default(cuid())
+  mailboxId String?
+  domain    String
+  checkedAt DateTime @default(now())
+
+  mxValid         Boolean
+  mxRecords       Json
+  spfValid        Boolean
+  spfRecord       String?
+  spfLookupCount  Int     @default(0)
+  spfWithinLimit  Boolean @default(true)
+  dkimValid       Boolean
+  dkimSelector    String?
+  dkimRecord      String?
+  dmarcValid      Boolean
+  dmarcPolicy     String?
+  dmarcRua        String?
+  dmarcRecord     String?
+  rblClean        Boolean
+  rblListings     Json
+  score           Int
+  fixInstructions Json
+
+  mailbox Mailbox? @relation(fields: [mailboxId], references: [id], onDelete: SetNull)
+
+  @@index([domain, checkedAt])
+  @@index([mailboxId, checkedAt])
+}
+
+model Campaign {
+  id                 String         @id @default(cuid())
+  userId             String
+  name               String
+  status             CampaignStatus @default(DRAFT)
+  plainTextOnly      Boolean        @default(true)
+  stopOnReply        Boolean        @default(true)
+  sendingWindowStart String         @default("08:30")
+  sendingWindowEnd   String         @default("16:30")
+  sendingDays        Int[]          @default([1, 2, 3, 4, 5])
+  timezone           String         @default("UTC")
+  minJitterSeconds   Int            @default(180)
+  maxJitterSeconds   Int            @default(540)
+  dailyLimit         Int            @default(100)
+  createdAt          DateTime       @default(now())
+  updatedAt          DateTime       @updatedAt
+
+  user              User              @relation(fields: [userId], references: [id], onDelete: Cascade)
+  campaignMailboxes CampaignMailbox[]
+  steps             SequenceStep[]
+  leads             Lead[]
+  emailLogs         EmailLog[]
+
+  @@index([userId, status])
+}
+
+model CampaignMailbox {
+  id         String @id @default(cuid())
+  campaignId String
+  mailboxId  String
+
+  campaign Campaign @relation(fields: [campaignId], references: [id], onDelete: Cascade)
+  mailbox  Mailbox  @relation(fields: [mailboxId], references: [id], onDelete: Cascade)
+
+  @@unique([campaignId, mailboxId])
+}
+
+model SequenceStep {
+  id              String   @id @default(cuid())
+  campaignId      String
+  stepOrder       Int
+  delayDays       Int      @default(0)
+  subjectTemplate String
+  bodyTemplate    String
+  isReplyThread   Boolean  @default(false)
+  createdAt       DateTime @default(now())
+  updatedAt       DateTime @updatedAt
+
+  campaign  Campaign   @relation(fields: [campaignId], references: [id], onDelete: Cascade)
+  emailLogs EmailLog[]
+
+  @@unique([campaignId, stepOrder])
+}
+
+model Lead {
+  id              String          @id @default(cuid())
+  campaignId      String
+  email           String
+  firstName       String?
+  lastName        String?
+  company         String?
+  timezone        String?
+  customFields    Json?
+  status          LeadStatus      @default(PENDING)
+  currentStep     Int             @default(0)
+  sentiment       ReplySentiment?
+  lastContactedAt DateTime?
+  nextSendAt      DateTime?
+  repliedAt       DateTime?
+  bouncedAt       DateTime?
+  bounceReason    String?
+  createdAt       DateTime        @default(now())
+  updatedAt       DateTime        @updatedAt
+
+  campaign  Campaign   @relation(fields: [campaignId], references: [id], onDelete: Cascade)
+  emailLogs EmailLog[]
+
+  @@unique([campaignId, email])
+  @@index([status, nextSendAt])
+  @@index([email])
+}
+
+model EmailLog {
+  id             String          @id @default(cuid())
+  campaignId     String?
+  sequenceStepId String?
+  leadId         String?
+  mailboxId      String
+  messageId      String?         @unique
+  inReplyTo      String?
+  references     String?
+  direction      EmailDirection
+  subject        String
+  bodyText       String
+  status         EmailStatus
+  sentiment      ReplySentiment?
+  bounceType     BounceType?
+  errorMessage   String?
+  sentAt         DateTime?
+  receivedAt     DateTime?
+  createdAt      DateTime        @default(now())
+
+  campaign     Campaign?     @relation(fields: [campaignId], references: [id], onDelete: SetNull)
+  sequenceStep SequenceStep? @relation(fields: [sequenceStepId], references: [id], onDelete: SetNull)
+  lead         Lead?         @relation(fields: [leadId], references: [id], onDelete: SetNull)
+  mailbox      Mailbox       @relation(fields: [mailboxId], references: [id], onDelete: Cascade)
+
+  @@index([mailboxId, createdAt])
+  @@index([leadId, createdAt])
+  @@index([inReplyTo])
+}
+
+model WarmupLog {
+  id                String       @id @default(cuid())
+  warmupId          String       @unique
+  senderMailboxId   String
+  receiverMailboxId String
+  messageId         String?
+  inReplyTo         String?
+  direction         String       @default("SEED_OUTBOUND")
+  folderFound       WarmupFolder @default(UNKNOWN)
+  rescuedFromSpam   Boolean      @default(false)
+  markedRead        Boolean      @default(false)
+  flagged           Boolean      @default(false)
+  replied           Boolean      @default(false)
+  sentAt            DateTime     @default(now())
+  polledAt          DateTime?
+  createdAt         DateTime     @default(now())
+
+  senderMailbox   Mailbox @relation("WarmupSender", fields: [senderMailboxId], references: [id], onDelete: Cascade)
+  receiverMailbox Mailbox @relation("WarmupReceiver", fields: [receiverMailboxId], references: [id], onDelete: Cascade)
+
+  @@index([senderMailboxId, sentAt])
+  @@index([receiverMailboxId, folderFound])
+}
+
+model SuppressionList {
+  id        String            @id @default(cuid())
+  userId    String?
+  email     String
+  domain    String
+  reason    SuppressionReason
+  source    String?
+  createdAt DateTime          @default(now())
+
+  user User? @relation(fields: [userId], references: [id], onDelete: Cascade)
+
+  @@unique([userId, email])
+  @@index([email])
+  @@index([domain])
+}
