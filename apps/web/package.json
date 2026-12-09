@@ -1,0 +1,11 @@
+{
+  "name": "@mailforge/web",
+  "version": "0.1.0",
+  "private": true,
+  "scripts": {
+    "dev": "next dev",
+    "build": "echo 'Next.js dashboard implemented in Phase 5'",
+    "start": "next start",
+    "typecheck": "echo 'Next.js typecheck in Phase 5'"
+  }
+}
