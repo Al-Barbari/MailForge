@@ -4,3 +4,7 @@ export * from './dns/health-checker.js';
 export * from './mail/oauth.js';
 export * from './mail/connection-manager.js';
 export * from './warmup/engine.js';
+export * from './leads/hygiene.js';
+export * from './campaign/spintax.js';
+export * from './campaign/spam-linter.js';
+export * from './campaign/scheduler.js';
