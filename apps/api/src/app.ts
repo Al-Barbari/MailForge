@@ -1,4 +1,4 @@
-import Fastify, { type FastifyInstance } from 'fastify';
+import Fastify, { type FastifyInstance, type FastifyRequest, type FastifyReply } from 'fastify';
 import cors from '@fastify/cors';
 import { z } from 'zod';
 import { Queue } from 'bullmq';
@@ -11,17 +11,31 @@ import {
   computeWarmupAnalytics,
   encryptNullable,
   encryptSecret,
+  hashPassword,
   hashRenderedContent,
   lintEmailCopy,
   parseCsvLeads,
   renderTemplate,
+  signJwt,
+  validateExternalMailHost,
   validateLeadBatch,
+  verifyJwt,
+  verifyPassword,
+  verifyUnsubscribeToken,
 } from '@mailforge/shared';
 
 export interface ApiServerOptions {
   enableLogger?: boolean;
+  jwtSecret?: string;
   dnsChecker?: DnsHealthChecker;
   mailManager?: MailConnectionManager;
+  validateHost?: (host: string) => Promise<void>;
+}
+
+declare module 'fastify' {
+  interface FastifyRequest {
+    authUser?: { id: string; email: string };
+  }
 }
 
 const domainCheckSchema = z.object({
@@ -31,7 +45,6 @@ const domainCheckSchema = z.object({
 });
 
 const createMailboxSchema = z.object({
-  userId: z.string().min(1),
   email: z.string().email(),
   displayName: z.string().optional(),
   provider: z.enum(['SMTP_IMAP', 'GOOGLE_OAUTH', 'MICROSOFT_OAUTH']).default('SMTP_IMAP'),
@@ -73,7 +86,9 @@ export function buildApiServer(options: ApiServerOptions = {}): FastifyInstance 
     logger: options.enableLogger ?? true,
   });
 
+  const jwtSecret = options.jwtSecret ?? process.env.JWT_SECRET;
   const dnsChecker = options.dnsChecker ?? new DnsHealthChecker();
+  const validateHost = options.validateHost ?? validateExternalMailHost;
   const mailManager =
     options.mailManager ??
     new MailConnectionManager({
@@ -91,9 +106,45 @@ export function buildApiServer(options: ApiServerOptions = {}): FastifyInstance 
       },
     });
 
-  app.register(cors, {
-    origin: process.env.CORS_ORIGIN ?? '*',
+  let sharedRedis: Redis | null = null;
+  let sharedCampaignQueue: Queue | null = null;
+
+  function getCampaignQueue(): Queue {
+    if (!sharedCampaignQueue) {
+      sharedRedis = new Redis(process.env.REDIS_URL ?? 'redis://localhost:6379', {
+        maxRetriesPerRequest: null,
+      });
+      sharedCampaignQueue = new Queue('campaign-send', { connection: sharedRedis });
+    }
+    return sharedCampaignQueue;
+  }
+
+  app.addHook('onClose', async () => {
+    if (sharedCampaignQueue) await sharedCampaignQueue.close().catch(() => {});
+    if (sharedRedis) await sharedRedis.quit().catch(() => {});
   });
+
+  app.register(cors, {
+    origin: process.env.CORS_ORIGIN ?? 'http://localhost:3000',
+  });
+
+  async function requireAuth(request: FastifyRequest, reply: FastifyReply) {
+    const authHeader = request.headers.authorization;
+    if (!authHeader || !authHeader.startsWith('Bearer ')) {
+      return reply.status(401).send({ error: 'Unauthorized: Missing Bearer token' });
+    }
+    const token = authHeader.slice('Bearer '.length).trim();
+    try {
+      const payload = verifyJwt(token, jwtSecret);
+      request.authUser = { id: payload.sub, email: payload.email };
+    } catch {
+      return reply.status(401).send({ error: 'Unauthorized: Invalid or expired token' });
+    }
+  }
+
+  // =========================================================================
+  // Health & Public Unsubscribe (HMAC-Signed, RFC 8058)
+  // =========================================================================
 
   app.get('/health', async () => ({
     status: 'ok',
@@ -101,7 +152,122 @@ export function buildApiServer(options: ApiServerOptions = {}): FastifyInstance 
     timestamp: new Date().toISOString(),
   }));
 
-  app.post('/api/domains/check', async (request, reply) => {
+  async function handleUnsubscribe(
+    emailRaw: string | undefined,
+    campaignId: string | undefined,
+    sig: string | undefined,
+    reply: FastifyReply,
+  ) {
+    const email = emailRaw?.trim().toLowerCase();
+    if (!email || !campaignId || !sig) {
+      return reply.status(400).send({ error: 'Missing email, campaignId, or sig' });
+    }
+    if (!verifyUnsubscribeToken(email, campaignId, sig, jwtSecret)) {
+      return reply.status(403).send({ error: 'Invalid unsubscribe signature' });
+    }
+
+    const campaign = await prisma.campaign.findUnique({
+      where: { id: campaignId },
+      select: { userId: true },
+    });
+
+    await prisma.lead.updateMany({
+      where: { campaignId, email },
+      data: { status: 'UNSUBSCRIBED', sentiment: 'UNSUBSCRIBE', nextSendAt: null },
+    });
+
+    if (campaign) {
+      const domain = email.split('@')[1] ?? '';
+      await prisma.suppressionList.upsert({
+        where: { userId_email: { userId: campaign.userId, email } },
+        update: { reason: 'UNSUBSCRIBE' },
+        create: {
+          userId: campaign.userId,
+          email,
+          domain,
+          reason: 'UNSUBSCRIBE',
+          source: 'ONE_CLICK_UNSUBSCRIBE',
+        },
+      });
+    }
+
+    return reply.status(200).send({ unsubscribed: true, email });
+  }
+
+  app.get('/api/unsubscribe', async (request, reply) => {
+    const q = request.query as { email?: string; campaignId?: string; sig?: string };
+    return handleUnsubscribe(q.email, q.campaignId, q.sig, reply);
+  });
+
+  app.post('/api/unsubscribe', async (request, reply) => {
+    const q = request.query as { email?: string; campaignId?: string; sig?: string };
+    return handleUnsubscribe(q.email, q.campaignId, q.sig, reply);
+  });
+
+  // =========================================================================
+  // Auth (Register / Login)
+  // =========================================================================
+
+  app.post('/api/auth/register', async (request, reply) => {
+    const schema = z.object({
+      email: z.string().email(),
+      password: z.string().min(8).max(128),
+      name: z.string().min(1).max(100).optional(),
+    });
+    const parsed = schema.safeParse(request.body);
+    if (!parsed.success) {
+      return reply.status(400).send({ error: 'Validation failed', details: parsed.error.flatten() });
+    }
+
+    const email = parsed.data.email.toLowerCase();
+    const existing = await prisma.user.findUnique({ where: { email } });
+    if (existing) {
+      return reply.status(409).send({ error: 'Email already registered' });
+    }
+
+    const user = await prisma.user.create({
+      data: {
+        email,
+        passwordHash: hashPassword(parsed.data.password),
+        name: parsed.data.name,
+      },
+    });
+
+    const token = signJwt({ sub: user.id, email: user.email }, jwtSecret);
+    return reply.status(201).send({
+      token,
+      user: { id: user.id, email: user.email, name: user.name },
+    });
+  });
+
+  app.post('/api/auth/login', async (request, reply) => {
+    const schema = z.object({
+      email: z.string().email(),
+      password: z.string().min(1),
+    });
+    const parsed = schema.safeParse(request.body);
+    if (!parsed.success) {
+      return reply.status(400).send({ error: 'Validation failed' });
+    }
+
+    const email = parsed.data.email.toLowerCase();
+    const user = await prisma.user.findUnique({ where: { email } });
+    if (!user || !verifyPassword(parsed.data.password, user.passwordHash)) {
+      return reply.status(401).send({ error: 'Invalid credentials' });
+    }
+
+    const token = signJwt({ sub: user.id, email: user.email }, jwtSecret);
+    return reply.status(200).send({
+      token,
+      user: { id: user.id, email: user.email, name: user.name },
+    });
+  });
+
+  // =========================================================================
+  // Protected Routes (JWT Required)
+  // =========================================================================
+
+  app.post('/api/domains/check', { preHandler: requireAuth }, async (request, reply) => {
     const parsed = domainCheckSchema.safeParse(request.body);
     if (!parsed.success) {
       return reply.status(400).send({
@@ -117,16 +283,16 @@ export function buildApiServer(options: ApiServerOptions = {}): FastifyInstance 
     return reply.status(200).send(report);
   });
 
-  app.get('/api/mailboxes', async (request) => {
-    const query = request.query as { userId?: string };
+  app.get('/api/mailboxes', { preHandler: requireAuth }, async (request) => {
+    const userId = request.authUser!.id;
     const mailboxes = await prisma.mailbox.findMany({
-      where: query.userId ? { userId: query.userId } : undefined,
+      where: { userId },
       orderBy: { createdAt: 'desc' },
     });
     return mailboxes.map((m) => sanitizeMailbox(m));
   });
 
-  app.post('/api/mailboxes', async (request, reply) => {
+  app.post('/api/mailboxes', { preHandler: requireAuth }, async (request, reply) => {
     const parsed = createMailboxSchema.safeParse(request.body);
     if (!parsed.success) {
       return reply.status(400).send({
@@ -136,11 +302,23 @@ export function buildApiServer(options: ApiServerOptions = {}): FastifyInstance 
     }
 
     const data = parsed.data;
+    try {
+      await Promise.all([
+        validateHost(data.smtpHost),
+        validateHost(data.imapHost),
+      ]);
+    } catch (err) {
+      return reply.status(400).send({
+        error: err instanceof Error ? err.message : 'Invalid mail host',
+      });
+    }
+
+    const userId = request.authUser!.id;
     const domain = data.email.split('@')[1].toLowerCase();
 
     const mailbox = await prisma.mailbox.create({
       data: {
-        userId: data.userId,
+        userId,
         email: data.email.toLowerCase(),
         displayName: data.displayName,
         domain,
@@ -178,11 +356,23 @@ export function buildApiServer(options: ApiServerOptions = {}): FastifyInstance 
     return reply.status(201).send(sanitizeMailbox(mailbox));
   });
 
-  app.post('/api/mailboxes/:id/verify', async (request, reply) => {
+  app.post('/api/mailboxes/:id/verify', { preHandler: requireAuth }, async (request, reply) => {
     const { id } = request.params as { id: string };
-    const mailbox = await prisma.mailbox.findUnique({ where: { id } });
+    const userId = request.authUser!.id;
+    const mailbox = await prisma.mailbox.findFirst({ where: { id, userId } });
     if (!mailbox) {
       return reply.status(404).send({ error: 'Mailbox not found' });
+    }
+
+    try {
+      await Promise.all([
+        validateHost(mailbox.smtpHost),
+        validateHost(mailbox.imapHost),
+      ]);
+    } catch (err) {
+      return reply.status(400).send({
+        error: err instanceof Error ? err.message : 'Blocked mail host',
+      });
     }
 
     const [smtp, imap] = await Promise.all([
@@ -193,9 +383,10 @@ export function buildApiServer(options: ApiServerOptions = {}): FastifyInstance 
     return reply.status(200).send({ mailboxId: id, smtp, imap });
   });
 
-  app.post('/api/mailboxes/:id/dns-health', async (request, reply) => {
+  app.post('/api/mailboxes/:id/dns-health', { preHandler: requireAuth }, async (request, reply) => {
     const { id } = request.params as { id: string };
-    const mailbox = await prisma.mailbox.findUnique({ where: { id } });
+    const userId = request.authUser!.id;
+    const mailbox = await prisma.mailbox.findFirst({ where: { id, userId } });
     if (!mailbox) {
       return reply.status(404).send({ error: 'Mailbox not found' });
     }
@@ -237,9 +428,10 @@ export function buildApiServer(options: ApiServerOptions = {}): FastifyInstance 
     return reply.status(200).send({ report, checkId: savedCheck.id });
   });
 
-  app.get('/api/mailboxes/:id/warmup-analytics', async (request, reply) => {
+  app.get('/api/mailboxes/:id/warmup-analytics', { preHandler: requireAuth }, async (request, reply) => {
     const { id } = request.params as { id: string };
-    const mailbox = await prisma.mailbox.findUnique({ where: { id } });
+    const userId = request.authUser!.id;
+    const mailbox = await prisma.mailbox.findFirst({ where: { id, userId } });
     if (!mailbox) {
       return reply.status(404).send({ error: 'Mailbox not found' });
     }
@@ -268,8 +460,9 @@ export function buildApiServer(options: ApiServerOptions = {}): FastifyInstance 
     });
   });
 
-  app.post('/api/mailboxes/:id/warmup/toggle', async (request, reply) => {
+  app.post('/api/mailboxes/:id/warmup/toggle', { preHandler: requireAuth }, async (request, reply) => {
     const { id } = request.params as { id: string };
+    const userId = request.authUser!.id;
     const bodySchema = z.object({
       warmupEnabled: z.boolean(),
       warmupStartVolume: z.number().int().min(1).max(100).optional(),
@@ -280,6 +473,11 @@ export function buildApiServer(options: ApiServerOptions = {}): FastifyInstance 
     const parsed = bodySchema.safeParse(request.body);
     if (!parsed.success) {
       return reply.status(400).send({ error: 'Validation failed', details: parsed.error.flatten() });
+    }
+
+    const existing = await prisma.mailbox.findFirst({ where: { id, userId } });
+    if (!existing) {
+      return reply.status(404).send({ error: 'Mailbox not found' });
     }
 
     const updated = await prisma.mailbox.update({
@@ -293,7 +491,7 @@ export function buildApiServer(options: ApiServerOptions = {}): FastifyInstance 
   // Campaigns, Spintax Linter & Lead Hygiene
   // =========================================================================
 
-  app.post('/api/campaigns/lint', async (request, reply) => {
+  app.post('/api/campaigns/lint', { preHandler: requireAuth }, async (request, reply) => {
     const schema = z.object({
       subject: z.string(),
       body: z.string(),
@@ -324,10 +522,10 @@ export function buildApiServer(options: ApiServerOptions = {}): FastifyInstance 
     });
   });
 
-  app.get('/api/campaigns', async (request) => {
-    const query = request.query as { userId?: string };
+  app.get('/api/campaigns', { preHandler: requireAuth }, async (request) => {
+    const userId = request.authUser!.id;
     return prisma.campaign.findMany({
-      where: query.userId ? { userId: query.userId } : undefined,
+      where: { userId },
       include: {
         steps: { orderBy: { stepOrder: 'asc' } },
         campaignMailboxes: { include: { mailbox: { select: { id: true, email: true, status: true } } } },
@@ -337,9 +535,9 @@ export function buildApiServer(options: ApiServerOptions = {}): FastifyInstance 
     });
   });
 
-  app.post('/api/campaigns', async (request, reply) => {
+  app.post('/api/campaigns', { preHandler: requireAuth }, async (request, reply) => {
+    const userId = request.authUser!.id;
     const schema = z.object({
-      userId: z.string().min(1),
       name: z.string().min(1),
       plainTextOnly: z.boolean().default(true),
       stopOnReply: z.boolean().default(true),
@@ -370,9 +568,16 @@ export function buildApiServer(options: ApiServerOptions = {}): FastifyInstance 
     }
 
     const d = parsed.data;
+    const ownedMailboxes = await prisma.mailbox.count({
+      where: { id: { in: d.mailboxIds }, userId },
+    });
+    if (ownedMailboxes !== d.mailboxIds.length) {
+      return reply.status(403).send({ error: 'One or more mailboxes do not belong to your account' });
+    }
+
     const campaign = await prisma.campaign.create({
       data: {
-        userId: d.userId,
+        userId,
         name: d.name,
         plainTextOnly: d.plainTextOnly,
         stopOnReply: d.stopOnReply,
@@ -396,8 +601,9 @@ export function buildApiServer(options: ApiServerOptions = {}): FastifyInstance 
     return reply.status(201).send(campaign);
   });
 
-  app.post('/api/campaigns/:id/leads/import', async (request, reply) => {
+  app.post('/api/campaigns/:id/leads/import', { preHandler: requireAuth }, async (request, reply) => {
     const { id } = request.params as { id: string };
+    const userId = request.authUser!.id;
     const schema = z.object({
       csvText: z.string().min(1),
       mapping: z.record(z.string()).default({
@@ -415,7 +621,7 @@ export function buildApiServer(options: ApiServerOptions = {}): FastifyInstance 
       return reply.status(400).send({ error: 'Validation failed', details: parsed.error.flatten() });
     }
 
-    const campaign = await prisma.campaign.findUnique({ where: { id } });
+    const campaign = await prisma.campaign.findFirst({ where: { id, userId } });
     if (!campaign) {
       return reply.status(404).send({ error: 'Campaign not found' });
     }
@@ -425,9 +631,16 @@ export function buildApiServer(options: ApiServerOptions = {}): FastifyInstance 
       ...parsed.data.mapping,
     });
 
-    const suppressed = await prisma.suppressionList.findMany({
-      select: { email: true },
-    });
+    const candidateEmails = [...new Set(rawRows.map((r) => r.email.trim().toLowerCase()).filter(Boolean))];
+    const suppressed = candidateEmails.length > 0
+      ? await prisma.suppressionList.findMany({
+          where: {
+            OR: [{ userId }, { userId: null }],
+            email: { in: candidateEmails },
+          },
+          select: { email: true },
+        })
+      : [];
     const suppressionSet = new Set(suppressed.map((s) => s.email.toLowerCase()));
 
     const { valid, rejected } = await validateLeadBatch(rawRows, suppressionSet, {
@@ -467,10 +680,11 @@ export function buildApiServer(options: ApiServerOptions = {}): FastifyInstance 
     });
   });
 
-  app.post('/api/campaigns/:id/launch', async (request, reply) => {
+  app.post('/api/campaigns/:id/launch', { preHandler: requireAuth }, async (request, reply) => {
     const { id } = request.params as { id: string };
-    const campaign = await prisma.campaign.findUnique({
-      where: { id },
+    const userId = request.authUser!.id;
+    const campaign = await prisma.campaign.findFirst({
+      where: { id, userId },
       include: {
         leads: { where: { status: 'PENDING' } },
         steps: { orderBy: { stepOrder: 'asc' } },
@@ -488,55 +702,57 @@ export function buildApiServer(options: ApiServerOptions = {}): FastifyInstance 
       data: { status: 'ACTIVE' },
     });
 
-    const redis = new Redis(process.env.REDIS_URL ?? 'redis://localhost:6379', {
-      maxRetriesPerRequest: null,
-    });
-    const queue = new Queue('campaign-send', { connection: redis });
+    const queue = getCampaignQueue();
+    let cursorDate = new Date();
+    let enqueued = 0;
+    const firstStepOrder = campaign.steps[0].stepOrder;
 
-    try {
-      let cursorDate = new Date();
-      let enqueued = 0;
-      const firstStepOrder = campaign.steps[0].stepOrder;
+    for (const lead of campaign.leads) {
+      const sendAt = computeNextJitteredSendTime(cursorDate, {
+        sendingDays: campaign.sendingDays,
+        sendingWindowStart: campaign.sendingWindowStart,
+        sendingWindowEnd: campaign.sendingWindowEnd,
+        timezone: lead.timezone ?? campaign.timezone,
+        minJitterSeconds: campaign.minJitterSeconds,
+        maxJitterSeconds: campaign.maxJitterSeconds,
+      });
 
-      for (const lead of campaign.leads) {
-        const sendAt = computeNextJitteredSendTime(cursorDate, {
-          sendingDays: campaign.sendingDays,
-          sendingWindowStart: campaign.sendingWindowStart,
-          sendingWindowEnd: campaign.sendingWindowEnd,
-          timezone: lead.timezone ?? campaign.timezone,
-          minJitterSeconds: campaign.minJitterSeconds,
-          maxJitterSeconds: campaign.maxJitterSeconds,
-        });
-
-        await queue.add(
-          'campaign-send',
-          { campaignId: id, leadId: lead.id, stepOrder: firstStepOrder },
-          {
-            delay: Math.max(0, sendAt.getTime() - Date.now()),
-            jobId: `campaign_${id}_lead_${lead.id}_step_${firstStepOrder}`,
-          },
-        );
-        cursorDate = sendAt;
-        enqueued += 1;
-      }
-
-      return reply.status(200).send({ campaignId: id, status: 'ACTIVE', enqueued });
-    } finally {
-      await queue.close();
-      await redis.quit();
+      await queue.add(
+        'campaign-send',
+        { campaignId: id, leadId: lead.id, stepOrder: firstStepOrder },
+        {
+          delay: Math.max(0, sendAt.getTime() - Date.now()),
+          jobId: `campaign_${id}_lead_${lead.id}_step_${firstStepOrder}`,
+        },
+      );
+      cursorDate = sendAt;
+      enqueued += 1;
     }
+
+    return reply.status(200).send({ campaignId: id, status: 'ACTIVE', enqueued });
   });
 
   // =========================================================================
   // Unified Inbox (Unibox)
   // =========================================================================
 
-  app.get('/api/unibox/threads', async (request) => {
-    const query = request.query as { sentiment?: string };
+  app.get('/api/unibox/threads', { preHandler: requireAuth }, async (request, reply) => {
+    const userId = request.authUser!.id;
+    const querySchema = z.object({
+      sentiment: z
+        .enum(['INTERESTED', 'NOT_INTERESTED', 'OUT_OF_OFFICE', 'UNSUBSCRIBE', 'NEUTRAL'])
+        .optional(),
+    });
+    const parsed = querySchema.safeParse(request.query);
+    if (!parsed.success) {
+      return reply.status(400).send({ error: 'Invalid sentiment filter' });
+    }
+
     const leads = await prisma.lead.findMany({
       where: {
+        campaign: { userId },
         status: { in: ['REPLIED', 'UNSUBSCRIBED', 'BOUNCED'] },
-        ...(query.sentiment ? { sentiment: query.sentiment as never } : {}),
+        ...(parsed.data.sentiment ? { sentiment: parsed.data.sentiment } : {}),
       },
       include: {
         campaign: { select: { id: true, name: true } },
@@ -545,11 +761,12 @@ export function buildApiServer(options: ApiServerOptions = {}): FastifyInstance 
       orderBy: { updatedAt: 'desc' },
       take: 100,
     });
-    return leads;
+    return reply.status(200).send(leads);
   });
 
-  app.post('/api/unibox/threads/:leadId/reply', async (request, reply) => {
+  app.post('/api/unibox/threads/:leadId/reply', { preHandler: requireAuth }, async (request, reply) => {
     const { leadId } = request.params as { leadId: string };
+    const userId = request.authUser!.id;
     const schema = z.object({
       mailboxId: z.string().min(1),
       subject: z.string().min(1),
@@ -561,11 +778,11 @@ export function buildApiServer(options: ApiServerOptions = {}): FastifyInstance 
     }
 
     const [lead, mailbox] = await Promise.all([
-      prisma.lead.findUnique({
-        where: { id: leadId },
+      prisma.lead.findFirst({
+        where: { id: leadId, campaign: { userId } },
         include: { emailLogs: { orderBy: { createdAt: 'desc' }, take: 1 } },
       }),
-      prisma.mailbox.findUnique({ where: { id: parsed.data.mailboxId } }),
+      prisma.mailbox.findFirst({ where: { id: parsed.data.mailboxId, userId } }),
     ]);
 
     if (!lead || !mailbox) {
@@ -602,8 +819,9 @@ export function buildApiServer(options: ApiServerOptions = {}): FastifyInstance 
     return reply.status(201).send(log);
   });
 
-  app.patch('/api/unibox/leads/:leadId/sentiment', async (request, reply) => {
+  app.patch('/api/unibox/leads/:leadId/sentiment', { preHandler: requireAuth }, async (request, reply) => {
     const { leadId } = request.params as { leadId: string };
+    const userId = request.authUser!.id;
     const schema = z.object({
       sentiment: z.enum([
         'INTERESTED',
@@ -616,6 +834,13 @@ export function buildApiServer(options: ApiServerOptions = {}): FastifyInstance 
     const parsed = schema.safeParse(request.body);
     if (!parsed.success) {
       return reply.status(400).send({ error: 'Validation failed', details: parsed.error.flatten() });
+    }
+
+    const existing = await prisma.lead.findFirst({
+      where: { id: leadId, campaign: { userId } },
+    });
+    if (!existing) {
+      return reply.status(404).send({ error: 'Lead not found' });
     }
 
     const updated = await prisma.lead.update({

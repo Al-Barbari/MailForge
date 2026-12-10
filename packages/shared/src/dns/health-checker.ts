@@ -1,4 +1,5 @@
 import { resolve4, resolveMx, resolveTxt } from 'node:dns/promises';
+import { isIPv4 } from 'node:net';
 
 export interface DnsResolverAdapter {
   resolveMx(domain: string): Promise<Array<{ exchange: string; priority: number }>>;
@@ -350,7 +351,7 @@ export class DnsHealthChecker {
     explicitIp?: string,
   ): Promise<string[]> {
     const ips = new Set<string>();
-    if (explicitIp && /^\d{1,3}(\.\d{1,3}){3}$/.test(explicitIp)) {
+    if (explicitIp && isIPv4(explicitIp)) {
       ips.add(explicitIp);
     }
     for (const mx of mxRecords.slice(0, 3)) {
