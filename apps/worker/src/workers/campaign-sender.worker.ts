@@ -1,11 +1,12 @@
 import type { Queue } from 'bullmq';
 import { prisma } from '@mailforge/database';
 import {
-  MailConnectionManager,
+  type MailConnectionManager,
   computeNextJitteredSendTime,
   renderTemplate,
   selectNextMailbox,
 } from '@mailforge/shared';
+import { createWorkerMailManager } from '../mail-manager.js';
 
 export interface CampaignSendJobData {
   campaignId: string;
@@ -22,7 +23,7 @@ export async function processCampaignSendJob(
     campaignQueue?: Pick<Queue<CampaignSendJobData>, 'add'>;
   } = {},
 ) {
-  const mailManager = options.mailManager ?? new MailConnectionManager();
+  const mailManager = options.mailManager ?? createWorkerMailManager();
 
   const [campaign, lead] = await Promise.all([
     prisma.campaign.findUnique({

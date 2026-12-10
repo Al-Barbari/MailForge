@@ -1,4 +1,5 @@
 import { Queue, Worker } from 'bullmq';
+import { prisma } from '@mailforge/database';
 import { createRedisConnection, QUEUE_NAMES } from './queues.js';
 import {
   runDailyWarmupRampReset,
@@ -91,8 +92,21 @@ export async function startWorkers() {
 }
 
 if (import.meta.url === `file://${process.argv[1]}`) {
-  startWorkers().catch((err) => {
-    console.error('[MailForge Worker] Fatal startup error:', err);
-    process.exit(1);
-  });
+  startWorkers()
+    .then(({ connection, queues, workers }) => {
+      const shutdown = async (signal: string) => {
+        console.log(`[MailForge Worker] Received ${signal}, shutting down...`);
+        await Promise.all(workers.map((w) => w.close().catch(() => {})));
+        await Promise.all(queues.map((q) => q.close().catch(() => {})));
+        await connection.quit().catch(() => {});
+        await prisma.$disconnect().catch(() => {});
+        process.exit(0);
+      };
+      process.on('SIGTERM', () => void shutdown('SIGTERM'));
+      process.on('SIGINT', () => void shutdown('SIGINT'));
+    })
+    .catch((err) => {
+      console.error('[MailForge Worker] Fatal startup error:', err);
+      process.exit(1);
+    });
 }

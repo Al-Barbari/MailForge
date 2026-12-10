@@ -48,6 +48,10 @@ describe('Warmup IMAP Spam Rescue & Engagement', () => {
     });
 
     expect(results).toHaveLength(1);
+    expect(mockClient.search).toHaveBeenCalledWith(
+      { seen: false, header: { 'X-Warmup-ID': '' } },
+      { uid: true },
+    );
     expect(messageMove).toHaveBeenCalledWith('42', 'INBOX', { uid: true });
     expect(messageFlagsAdd).toHaveBeenCalledWith('42', ['\\Seen', '\\Flagged'], { uid: true });
     expect(sendReply).toHaveBeenCalledWith(
