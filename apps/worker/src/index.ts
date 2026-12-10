@@ -5,6 +5,10 @@ import {
   runWarmupPollCycle,
   runWarmupSendCycle,
 } from './workers/warmup.worker.js';
+import {
+  processCampaignSendJob,
+  type CampaignSendJobData,
+} from './workers/campaign-sender.worker.js';
 
 export async function startWorkers() {
   const connection = createRedisConnection();
@@ -12,6 +16,9 @@ export async function startWorkers() {
   const warmupSendQueue = new Queue(QUEUE_NAMES.WARMUP_SEND, { connection });
   const warmupPollQueue = new Queue(QUEUE_NAMES.WARMUP_POLL, { connection });
   const warmupResetQueue = new Queue(QUEUE_NAMES.WARMUP_DAILY_RESET, { connection });
+  const campaignSendQueue = new Queue<CampaignSendJobData>(QUEUE_NAMES.CAMPAIGN_SEND, {
+    connection,
+  });
 
   const pollIntervalMs = Number(process.env.WARMUP_POLL_INTERVAL_MS ?? 720_000);
 
@@ -51,12 +58,21 @@ export async function startWorkers() {
     { connection },
   );
 
-  console.log('[MailForge Worker] Warmup workers registered and listening.');
+  const campaignWorker = new Worker<CampaignSendJobData>(
+    QUEUE_NAMES.CAMPAIGN_SEND,
+    async (job) =>
+      processCampaignSendJob(job.data, {
+        campaignQueue: campaignSendQueue,
+      }),
+    { connection, concurrency: 5 },
+  );
+
+  console.log('[MailForge Worker] Warmup & Campaign workers registered and listening.');
 
   return {
     connection,
-    queues: [warmupSendQueue, warmupPollQueue, warmupResetQueue],
-    workers: [sendWorker, pollWorker, resetWorker],
+    queues: [warmupSendQueue, warmupPollQueue, warmupResetQueue, campaignSendQueue],
+    workers: [sendWorker, pollWorker, resetWorker, campaignWorker],
   };
 }
 
