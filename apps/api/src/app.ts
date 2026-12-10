@@ -5,6 +5,7 @@ import { prisma } from '@mailforge/database';
 import {
   DnsHealthChecker,
   MailConnectionManager,
+  computeWarmupAnalytics,
   encryptNullable,
   encryptSecret,
 } from '@mailforge/shared';
@@ -226,6 +227,58 @@ export function buildApiServer(options: ApiServerOptions = {}): FastifyInstance 
     });
 
     return reply.status(200).send({ report, checkId: savedCheck.id });
+  });
+
+  app.get('/api/mailboxes/:id/warmup-analytics', async (request, reply) => {
+    const { id } = request.params as { id: string };
+    const mailbox = await prisma.mailbox.findUnique({ where: { id } });
+    if (!mailbox) {
+      return reply.status(404).send({ error: 'Mailbox not found' });
+    }
+
+    const thirtyDaysAgo = new Date(Date.now() - 30 * 86_400_000);
+    const logs = await prisma.warmupLog.findMany({
+      where: {
+        senderMailboxId: id,
+        sentAt: { gte: thirtyDaysAgo },
+      },
+      orderBy: { sentAt: 'desc' },
+    });
+
+    return reply.status(200).send({
+      mailboxId: id,
+      warmupEnabled: mailbox.warmupEnabled,
+      warmupCurrentLimit: mailbox.warmupCurrentLimit,
+      warmupSentToday: mailbox.warmupSentToday,
+      warmupMaxCap: mailbox.warmupMaxCap,
+      windows: {
+        last7Days: computeWarmupAnalytics(logs, 7),
+        last14Days: computeWarmupAnalytics(logs, 14),
+        last30Days: computeWarmupAnalytics(logs, 30),
+      },
+      recentLogs: logs.slice(0, 25),
+    });
+  });
+
+  app.post('/api/mailboxes/:id/warmup/toggle', async (request, reply) => {
+    const { id } = request.params as { id: string };
+    const bodySchema = z.object({
+      warmupEnabled: z.boolean(),
+      warmupStartVolume: z.number().int().min(1).max(100).optional(),
+      warmupDailyIncrement: z.number().int().min(1).max(50).optional(),
+      warmupMaxCap: z.number().int().min(1).max(200).optional(),
+      warmupTargetReplyRate: z.number().min(0).max(1).optional(),
+    });
+    const parsed = bodySchema.safeParse(request.body);
+    if (!parsed.success) {
+      return reply.status(400).send({ error: 'Validation failed', details: parsed.error.flatten() });
+    }
+
+    const updated = await prisma.mailbox.update({
+      where: { id },
+      data: parsed.data,
+    });
+    return reply.status(200).send(sanitizeMailbox(updated));
   });
 
   return app;
