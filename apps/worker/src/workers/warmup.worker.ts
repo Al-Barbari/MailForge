@@ -1,7 +1,7 @@
 import { randomUUID } from 'node:crypto';
 import { prisma } from '@mailforge/database';
 import {
-  MailConnectionManager,
+  type MailConnectionManager,
   calculateNextWarmupLimit,
   computeWarmupAnalytics,
   generateWarmupEmail,
@@ -10,6 +10,7 @@ import {
   selectWarmupPeers,
   shouldAutoPauseForSpam,
 } from '@mailforge/shared';
+import { createWorkerMailManager } from '../mail-manager.js';
 
 export interface WarmupImapClient {
   getMailboxLock(path: string): Promise<{ release: () => void }>;
@@ -92,7 +93,10 @@ export async function rescueAndEngageWarmupFolder(
   const lock = await client.getMailboxLock(folderPath);
 
   try {
-    const uids = await client.search({ header: { 'X-Warmup-ID': '' } }, { uid: true });
+    const uids = await client.search(
+      { seen: false, header: { 'X-Warmup-ID': '' } },
+      { uid: true },
+    );
     if (!uids || !Array.isArray(uids) || uids.length === 0) {
       return outcomes;
     }
@@ -162,7 +166,7 @@ export async function rescueAndEngageWarmupFolder(
 }
 
 export async function runWarmupSendCycle(
-  mailManager: MailConnectionManager = new MailConnectionManager(),
+  mailManager: MailConnectionManager = createWorkerMailManager(),
 ): Promise<{ sent: number }> {
   const pool = await prisma.mailbox.findMany({
     where: {
@@ -173,49 +177,53 @@ export async function runWarmupSendCycle(
 
   let sent = 0;
   for (const sender of pool) {
-    const remaining = sender.warmupCurrentLimit - sender.warmupSentToday;
-    if (remaining <= 0) continue;
+    try {
+      const remaining = sender.warmupCurrentLimit - sender.warmupSentToday;
+      if (remaining <= 0) continue;
 
-    const peers = selectWarmupPeers(sender, pool, 1);
-    if (peers.length === 0) continue;
+      const peers = selectWarmupPeers(sender, pool, 1);
+      if (peers.length === 0) continue;
 
-    const receiver = peers[0];
-    const warmupId = randomUUID();
-    const senderName = sender.displayName ?? sender.email.split('@')[0];
-    const receiverName = receiver.displayName ?? receiver.email.split('@')[0];
-    const { subject, body } = generateWarmupEmail(senderName, receiverName);
+      const receiver = peers[0];
+      const warmupId = randomUUID();
+      const senderName = sender.displayName ?? sender.email.split('@')[0];
+      const receiverName = receiver.displayName ?? receiver.email.split('@')[0];
+      const { subject, body } = generateWarmupEmail(senderName, receiverName);
 
-    const info = await mailManager.sendMail(sender, {
-      to: receiver.email,
-      subject,
-      text: body,
-      headers: { 'X-Warmup-ID': warmupId },
-    });
+      const info = await mailManager.sendMail(sender, {
+        to: receiver.email,
+        subject,
+        text: body,
+        headers: { 'X-Warmup-ID': warmupId },
+      });
 
-    await prisma.warmupLog.create({
-      data: {
-        warmupId,
-        senderMailboxId: sender.id,
-        receiverMailboxId: receiver.id,
-        messageId: info.messageId,
-        direction: 'SEED_OUTBOUND',
-        folderFound: 'UNKNOWN',
-      },
-    });
+      await prisma.warmupLog.create({
+        data: {
+          warmupId,
+          senderMailboxId: sender.id,
+          receiverMailboxId: receiver.id,
+          messageId: info.messageId,
+          direction: 'SEED_OUTBOUND',
+          folderFound: 'UNKNOWN',
+        },
+      });
 
-    await prisma.mailbox.update({
-      where: { id: sender.id },
-      data: { warmupSentToday: { increment: 1 } },
-    });
+      await prisma.mailbox.update({
+        where: { id: sender.id },
+        data: { warmupSentToday: { increment: 1 } },
+      });
 
-    sent += 1;
+      sent += 1;
+    } catch (err) {
+      console.error(`[WarmupSend] Failed for mailbox ${sender.email}:`, err);
+    }
   }
 
   return { sent };
 }
 
 export async function runWarmupPollCycle(
-  mailManager: MailConnectionManager = new MailConnectionManager(),
+  mailManager: MailConnectionManager = createWorkerMailManager(),
 ): Promise<{ polledMailboxes: number; rescued: number; autoPaused: number }> {
   const thresholdPct = Number(process.env.WARMUP_SPAM_THRESHOLD_PCT ?? 15);
   const mailboxes = await prisma.mailbox.findMany({
@@ -229,82 +237,87 @@ export async function runWarmupPollCycle(
   let autoPaused = 0;
 
   for (const mailbox of mailboxes) {
-    await mailManager.withImapClient(mailbox, async (client) => {
-      const folders = await client.list();
-      const targetFolders = folders.filter(
-        (f) => f.path.toUpperCase() === 'INBOX' || isJunkFolder(f),
+    try {
+      await mailManager.withImapClient(mailbox, async (client) => {
+        const folders = await client.list();
+        const targetFolders = folders.filter(
+          (f) => f.path.toUpperCase() === 'INBOX' || isJunkFolder(f),
+        );
+
+        for (const folder of targetFolders) {
+          const isSpam = isJunkFolder(folder);
+          const outcomes = await rescueAndEngageWarmupFolder({
+            client,
+            folderPath: folder.path,
+            isSpamFolder: isSpam,
+            mailbox,
+            sendReply: (input) => mailManager.sendMail(mailbox, input),
+            recordPollResult: async (res) => {
+              await prisma.warmupLog.updateMany({
+                where: { warmupId: res.warmupId, polledAt: null },
+                data: {
+                  folderFound: res.folderFound,
+                  rescuedFromSpam: res.rescuedFromSpam,
+                  markedRead: res.markedRead,
+                  flagged: res.flagged,
+                  replied: res.replied,
+                  polledAt: new Date(),
+                },
+              });
+            },
+          });
+          rescued += outcomes.filter((o) => o.rescuedFromSpam).length;
+        }
+      });
+
+      const sevenDaysAgo = new Date(Date.now() - 7 * 86_400_000);
+      const recentLogs = await prisma.warmupLog.findMany({
+        where: {
+          senderMailboxId: mailbox.id,
+          sentAt: { gte: sevenDaysAgo },
+        },
+      });
+
+      const analytics = computeWarmupAnalytics(recentLogs, 7);
+      const placedCount = analytics.inboxCount + analytics.spamCount;
+      const pauseTriggered = shouldAutoPauseForSpam(
+        analytics.spamRatePct,
+        placedCount,
+        thresholdPct,
       );
 
-      for (const folder of targetFolders) {
-        const isSpam = isJunkFolder(folder);
-        const outcomes = await rescueAndEngageWarmupFolder({
-          client,
-          folderPath: folder.path,
-          isSpamFolder: isSpam,
-          mailbox,
-          sendReply: (input) => mailManager.sendMail(mailbox, input),
-          recordPollResult: async (res) => {
-            await prisma.warmupLog.updateMany({
-              where: { warmupId: res.warmupId },
-              data: {
-                folderFound: res.folderFound,
-                rescuedFromSpam: res.rescuedFromSpam,
-                markedRead: res.markedRead,
-                flagged: res.flagged,
-                replied: res.replied,
-                polledAt: new Date(),
-              },
-            });
-          },
-        });
-        rescued += outcomes.filter((o) => o.rescuedFromSpam).length;
-      }
-    });
-
-    const sevenDaysAgo = new Date(Date.now() - 7 * 86_400_000);
-    const recentLogs = await prisma.warmupLog.findMany({
-      where: {
-        senderMailboxId: mailbox.id,
-        sentAt: { gte: sevenDaysAgo },
-      },
-    });
-
-    const analytics = computeWarmupAnalytics(recentLogs, 7);
-    const placedCount = analytics.inboxCount + analytics.spamCount;
-    const pauseTriggered = shouldAutoPauseForSpam(
-      analytics.spamRatePct,
-      placedCount,
-      thresholdPct,
-    );
-
-    await prisma.mailbox.update({
-      where: { id: mailbox.id },
-      data: {
-        warmupSpamRatePct: analytics.spamRatePct,
-        lastImapPollAt: new Date(),
-        ...(pauseTriggered
-          ? {
-              pauseReason: `Warmup spam rate ${analytics.spamRatePct}% exceeded ${thresholdPct}% threshold`,
-            }
-          : {}),
-      },
-    });
-
-    if (pauseTriggered) {
-      const linkedCampaigns = await prisma.campaignMailbox.findMany({
-        where: { mailboxId: mailbox.id },
-        select: { campaignId: true },
+      await prisma.mailbox.update({
+        where: { id: mailbox.id },
+        data: {
+          warmupSpamRatePct: analytics.spamRatePct,
+          lastImapPollAt: new Date(),
+          ...(pauseTriggered
+            ? {
+                status: 'PAUSED',
+                pauseReason: `Warmup spam rate ${analytics.spamRatePct}% exceeded ${thresholdPct}% threshold`,
+              }
+            : {}),
+        },
       });
-      if (linkedCampaigns.length > 0) {
-        await prisma.campaign.updateMany({
-          where: {
-            id: { in: linkedCampaigns.map((c) => c.campaignId) },
-            status: 'ACTIVE',
-          },
-          data: { status: 'PAUSED' },
+
+      if (pauseTriggered) {
+        const linkedCampaigns = await prisma.campaignMailbox.findMany({
+          where: { mailboxId: mailbox.id },
+          select: { campaignId: true },
         });
+        if (linkedCampaigns.length > 0) {
+          await prisma.campaign.updateMany({
+            where: {
+              id: { in: linkedCampaigns.map((c) => c.campaignId) },
+              status: 'ACTIVE',
+            },
+            data: { status: 'PAUSED' },
+          });
+        }
+        autoPaused += 1;
       }
-      autoPaused += 1;
+    } catch (err) {
+      console.error(`[WarmupPoll] Failed for mailbox ${mailbox.email}:`, err);
     }
   }
 
@@ -312,6 +325,11 @@ export async function runWarmupPollCycle(
 }
 
 export async function runDailyWarmupRampReset(): Promise<{ updated: number }> {
+  // Reset daily campaign send counter for ALL mailboxes (including non-warmup)
+  await prisma.mailbox.updateMany({
+    data: { sentTodayCount: 0 },
+  });
+
   const mailboxes = await prisma.mailbox.findMany({
     where: { warmupEnabled: true },
   });
@@ -326,7 +344,6 @@ export async function runDailyWarmupRampReset(): Promise<{ updated: number }> {
       where: { id: mailbox.id },
       data: {
         warmupSentToday: 0,
-        sentTodayCount: 0,
         warmupCurrentLimit: nextLimit,
       },
     });

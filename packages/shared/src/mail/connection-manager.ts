@@ -253,7 +253,11 @@ export class MailConnectionManager {
 
   async createImapClient(mailbox: MailboxConnectionConfig): Promise<ImapFlow> {
     const opts = await this.buildImapClientOptions(mailbox);
-    return new ImapFlow(opts);
+    const client = new ImapFlow(opts);
+    client.on('error', () => {
+      // Prevent unhandled error event crashes on transient socket drops
+    });
+    return client;
   }
 
   async withImapClient<T>(
@@ -261,8 +265,8 @@ export class MailConnectionManager {
     fn: (client: ImapFlow) => Promise<T>,
   ): Promise<T> {
     const client = await this.createImapClient(mailbox);
-    await client.connect();
     try {
+      await client.connect();
       return await fn(client);
     } finally {
       await client.logout().catch(() => {});
