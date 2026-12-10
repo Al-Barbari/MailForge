@@ -108,8 +108,8 @@ export function computeNextJitteredSendTime(
 
     if (isAllowedDay && currentMinutes < startMinutes) {
       const diffMinutes = startMinutes - currentMinutes;
-      candidate = new Date(candidate.getTime() + diffMinutes * 60_000 + jitterSec * 1000);
-      return candidate;
+      candidate = new Date(candidate.getTime() + diffMinutes * 60_000);
+      continue;
     }
 
     // Advance to next day's window start

@@ -5,6 +5,7 @@ import {
   computeNextJitteredSendTime,
   renderTemplate,
   selectNextMailbox,
+  signUnsubscribeToken,
 } from '@mailforge/shared';
 import { createWorkerMailManager } from '../mail-manager.js';
 
@@ -45,7 +46,10 @@ export async function processCampaignSendJob(
   }
 
   const suppressed = await prisma.suppressionList.findFirst({
-    where: { email: lead.email.toLowerCase() },
+    where: {
+      OR: [{ userId: campaign.userId }, { userId: null }],
+      email: lead.email.toLowerCase(),
+    },
   });
   if (suppressed) {
     await prisma.lead.update({
@@ -64,23 +68,63 @@ export async function processCampaignSendJob(
     return { skipped: true, reason: 'NO_MORE_STEPS' };
   }
 
+  // Enforce Campaign.dailyLimit
+  const startOfDayUtc = new Date();
+  startOfDayUtc.setUTCHours(0, 0, 0, 0);
+  const campaignSentToday = await prisma.emailLog.count({
+    where: {
+      campaignId: campaign.id,
+      direction: 'OUTBOUND',
+      status: 'SENT',
+      sentAt: { gte: startOfDayUtc },
+    },
+  });
+
+  if (campaignSentToday >= campaign.dailyLimit) {
+    if (options.campaignQueue) {
+      await options.campaignQueue.add('campaign-send', data, {
+        delay: 3_600_000,
+        jobId: `campaign_${campaign.id}_lead_${lead.id}_step_${step.stepOrder}_retry`,
+      });
+    }
+    return { deferred: true, reason: 'CAMPAIGN_DAILY_LIMIT' };
+  }
+
   const pool = campaign.campaignMailboxes.map((cm) => cm.mailbox);
   const cursor = mailboxRotationCursor.get(campaign.id) ?? 0;
-  const picked = selectNextMailbox(pool, cursor);
+  let picked = selectNextMailbox(pool, cursor);
+  let reservedMailbox: (typeof pool)[number] | null = null;
 
-  if (!picked) {
-    // Requeue with 30-min backoff if all mailboxes hit daily limit
+  // Atomically reserve dailySendLimit slot in PostgreSQL across concurrent workers
+  while (picked) {
+    const affected = await prisma.$executeRaw`
+      UPDATE "Mailbox"
+      SET "sentTodayCount" = "sentTodayCount" + 1
+      WHERE "id" = ${picked.mailbox.id}
+        AND "status" = 'ACTIVE'
+        AND "sentTodayCount" < "dailySendLimit"
+    `;
+    if (affected > 0) {
+      reservedMailbox = picked.mailbox;
+      mailboxRotationCursor.set(campaign.id, picked.nextCursor);
+      break;
+    }
+    const remainingPool = pool.filter((m) => m.id !== picked!.mailbox.id);
+    if (remainingPool.length === 0) break;
+    picked = selectNextMailbox(remainingPool, 0);
+  }
+
+  if (!reservedMailbox) {
     if (options.campaignQueue) {
       await options.campaignQueue.add('campaign-send', data, {
         delay: 1_800_000,
-        jobId: `campaign_${campaign.id}_lead_${lead.id}_step_${step.stepOrder}_retry_${Date.now()}`,
+        jobId: `campaign_${campaign.id}_lead_${lead.id}_step_${step.stepOrder}_retry`,
       });
     }
     return { deferred: true, reason: 'NO_AVAILABLE_MAILBOX' };
   }
 
-  mailboxRotationCursor.set(campaign.id, picked.nextCursor);
-  const mailbox = picked.mailbox;
+  const mailbox = reservedMailbox;
 
   const customVars =
     lead.customFields && typeof lead.customFields === 'object'
@@ -111,17 +155,33 @@ export async function processCampaignSendJob(
     }
   }
 
-  const unsubscribeUrl = `${process.env.NEXT_PUBLIC_API_URL ?? 'http://localhost:4000'}/api/unsubscribe?email=${encodeURIComponent(lead.email)}&campaignId=${campaign.id}`;
+  const apiPublicUrl =
+    process.env.API_PUBLIC_URL ??
+    process.env.NEXT_PUBLIC_API_URL ??
+    'http://localhost:4000';
+  const sig = signUnsubscribeToken(lead.email, campaign.id);
+  const unsubscribeUrl = `${apiPublicUrl}/api/unsubscribe?email=${encodeURIComponent(lead.email)}&campaignId=${encodeURIComponent(campaign.id)}&sig=${encodeURIComponent(sig)}`;
 
-  const info = await mailManager.sendMail(mailbox, {
-    to: lead.email,
-    subject: step.isReplyThread && !/^re:/i.test(subject) ? `Re: ${subject}` : subject,
-    text: bodyText,
-    html: campaign.plainTextOnly ? undefined : bodyText.replace(/\n/g, '<br/>'),
-    inReplyTo,
-    references,
-    listUnsubscribeUrl: unsubscribeUrl,
-  });
+  let info;
+  try {
+    info = await mailManager.sendMail(mailbox, {
+      to: lead.email,
+      subject: step.isReplyThread && !/^re:/i.test(subject) ? `Re: ${subject}` : subject,
+      text: bodyText,
+      html: campaign.plainTextOnly ? undefined : bodyText.replace(/\n/g, '<br/>'),
+      inReplyTo,
+      references,
+      listUnsubscribeUrl: unsubscribeUrl,
+    });
+  } catch (err) {
+    // Release reserved quota slot if SMTP send fails
+    await prisma.$executeRaw`
+      UPDATE "Mailbox"
+      SET "sentTodayCount" = GREATEST(0, "sentTodayCount" - 1)
+      WHERE "id" = ${mailbox.id}
+    `;
+    throw err;
+  }
 
   await prisma.emailLog.create({
     data: {
@@ -140,12 +200,8 @@ export async function processCampaignSendJob(
     },
   });
 
-  await prisma.mailbox.update({
-    where: { id: mailbox.id },
-    data: { sentTodayCount: { increment: 1 } },
-  });
-
-  const nextStep = campaign.steps.find((s) => s.stepOrder === step.stepOrder + 1);
+  // Support non-contiguous stepOrder values (e.g. 1 -> 3)
+  const nextStep = campaign.steps.find((s) => s.stepOrder > step.stepOrder);
   if (nextStep && options.campaignQueue) {
     const baseNext = new Date(Date.now() + nextStep.delayDays * 86_400_000);
     const nextSendAt = computeNextJitteredSendTime(baseNext, {

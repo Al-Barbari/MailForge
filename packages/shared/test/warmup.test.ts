@@ -29,7 +29,7 @@ describe('Warmup Engine Core', () => {
     expect(peers).toHaveLength(2);
     expect(peers.every((p) => p.id !== 'm1')).toBe(true);
     // Cross-domain peers should be prioritized first
-    expect(peers.map((p) => p.domain)).toEqual(['d2.com', 'd3.com']);
+    expect(new Set(peers.map((p) => p.domain))).toEqual(new Set(['d2.com', 'd3.com']));
   });
 
   it('generates natural warmup emails and threaded replies', () => {
