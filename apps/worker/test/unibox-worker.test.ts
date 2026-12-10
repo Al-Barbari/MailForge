@@ -17,4 +17,25 @@ describe('Unibox Sequence Cancellation', () => {
     expect(cancelled).toBe(2);
     expect(remove).toHaveBeenCalledTimes(2);
   });
+
+  it('cancels non-contiguous steps > 10 and _retry jobs', async () => {
+    const remove = vi.fn().mockResolvedValue(undefined);
+    const fakeQueue = {
+      getJob: vi.fn().mockImplementation(async (jobId: string) => {
+        if (jobId.endsWith('_step_15_retry') || jobId.endsWith('_step_20')) {
+          return { remove };
+        }
+        return null;
+      }),
+    };
+
+    const cancelled = await cancelPendingFollowUps(
+      fakeQueue as never,
+      'camp_1',
+      'lead_1',
+      [1, 15, 20],
+    );
+    expect(cancelled).toBe(2);
+    expect(remove).toHaveBeenCalledTimes(2);
+  });
 });

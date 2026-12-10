@@ -32,6 +32,20 @@ describe('Bounce Parser & Sentiment Classifier', () => {
     expect(result.bouncedRecipient).toBe('user@busycorp.com');
   });
 
+  it('prefers Final-Recipient DSN header over earlier sender email in body', () => {
+    const result = parseBounceMessage({
+      from: 'MAILER-DAEMON@mx.example.com',
+      subject: 'Returned mail: see transcript for details',
+      bodyText:
+        'From: sender@mycompany.com\nTo: target@client.org\nFinal-Recipient: rfc822; target@client.org\nDiagnostic-Code: smtp; 550 5.1.1 User unknown',
+      excludeEmail: 'sender@mycompany.com',
+    });
+
+    expect(result.isBounce).toBe(true);
+    expect(result.bounceType).toBe('HARD');
+    expect(result.bouncedRecipient).toBe('target@client.org');
+  });
+
   it('auto-pauses mailbox when bounce rate exceeds 3% with sufficient sends', () => {
     expect(shouldAutoPauseForBounceRate(4, 100, 3)).toBe(true);
     expect(shouldAutoPauseForBounceRate(3, 100, 3)).toBe(false);

@@ -2,6 +2,7 @@ export interface BounceInput {
   from: string;
   subject: string;
   bodyText: string;
+  excludeEmail?: string;
 }
 
 export interface ParsedBounce {
@@ -49,15 +50,26 @@ export function parseBounceMessage(input: BounceInput): ParsedBounce {
 
   const bounceType: 'HARD' | 'SOFT' = smtpCode?.startsWith('4') ? 'SOFT' : 'HARD';
 
-  // Extract first non-daemon email address from bodyText
-  const emailMatches =
-    input.bodyText.match(/[a-zA-Z0-9._%+-]+@[a-zA-Z0-9.-]+\.[a-zA-Z]{2,}/g) ?? [];
-  const bouncedRecipient =
-    emailMatches.find(
-      (e) =>
-        !BOUNCE_SENDERS.some((s) => e.toLowerCase().includes(s)) &&
-        !e.toLowerCase().includes('googlemail.com'),
-    )?.toLowerCase() ?? null;
+  // Prefer structured DSN headers before falling back to body regex
+  const dsnHeaderMatch = input.bodyText.match(
+    /(?:Final-Recipient|Original-Recipient|X-Failed-Recipients):\s*(?:rfc822;\s*)?([a-zA-Z0-9._%+-]+@[a-zA-Z0-9.-]+\.[a-zA-Z]{2,})/i,
+  );
+  let bouncedRecipient = dsnHeaderMatch ? dsnHeaderMatch[1].toLowerCase() : null;
+
+  if (!bouncedRecipient) {
+    const excludeLower = input.excludeEmail?.toLowerCase();
+    const emailMatches =
+      input.bodyText.match(/[a-zA-Z0-9._%+-]+@[a-zA-Z0-9.-]+\.[a-zA-Z]{2,}/g) ?? [];
+    bouncedRecipient =
+      emailMatches
+        .find(
+          (e) =>
+            e.toLowerCase() !== excludeLower &&
+            !BOUNCE_SENDERS.some((s) => e.toLowerCase().includes(s)) &&
+            !e.toLowerCase().includes('googlemail.com'),
+        )
+        ?.toLowerCase() ?? null;
+  }
 
   return {
     isBounce: true,

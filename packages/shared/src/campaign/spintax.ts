@@ -9,11 +9,10 @@ export function resolveSpintax(
   randomFn: () => number = Math.random,
 ): string {
   let result = template;
-  const innermostRegex = /\{([^{}]+)\}/g;
+  const hasSpintaxRegex = /\{[^{}]*\|[^{}]*\}/;
 
-  while (innermostRegex.test(result)) {
-    result = result.replace(innermostRegex, (match, group: string) => {
-      // Do not treat {{variable}} placeholders as Spintax
+  while (hasSpintaxRegex.test(result)) {
+    result = result.replace(/\{([^{}]+)\}/g, (match, group: string) => {
       if (!group.includes('|')) {
         return match;
       }
@@ -21,10 +20,6 @@ export function resolveSpintax(
       const idx = Math.min(choices.length - 1, Math.floor(randomFn() * choices.length));
       return choices[idx];
     });
-    // Prevent infinite loop when only {{var}} remains
-    if (!/\{[^{}]*\|[^{}]*\}/.test(result)) {
-      break;
-    }
   }
 
   return result;
@@ -44,8 +39,15 @@ export function renderTemplate(
   variables: Record<string, string | undefined>,
   randomFn: () => number = Math.random,
 ): string {
-  const withVars = interpolateVariables(template, variables);
-  return resolveSpintax(withVars, randomFn);
+  // Protect {{varName}} placeholders specifically (without touching nested Spintax `}}`),
+  // so variable values containing `{a|b}` are never spun.
+  const escaped = template.replace(
+    /\{\{\s*([a-zA-Z0-9_]+)\s*\}\}/g,
+    '\u0000VAR:$1\u0000',
+  );
+  const spun = resolveSpintax(escaped, randomFn);
+  const restored = spun.replace(/\u0000VAR:([a-zA-Z0-9_]+)\u0000/g, '{{$1}}');
+  return interpolateVariables(restored, variables);
 }
 
 export function hashRenderedContent(subject: string, body: string): string {

@@ -13,15 +13,21 @@ export async function cancelPendingFollowUps(
   campaignQueue: Pick<Queue<CampaignSendJobData>, 'getJob'>,
   campaignId: string,
   leadId: string,
-  maxSteps: number = 10,
+  stepOrders: number[] | number = 10,
 ): Promise<number> {
+  const orders = Array.isArray(stepOrders)
+    ? stepOrders
+    : Array.from({ length: stepOrders }, (_, i) => i + 1);
+
   let cancelled = 0;
-  for (let step = 1; step <= maxSteps; step++) {
-    const jobId = `campaign_${campaignId}_lead_${leadId}_step_${step}`;
-    const job = await campaignQueue.getJob(jobId);
-    if (job) {
-      await job.remove();
-      cancelled += 1;
+  for (const step of orders) {
+    for (const suffix of ['', '_retry']) {
+      const jobId = `campaign_${campaignId}_lead_${leadId}_step_${step}${suffix}`;
+      const job = await campaignQueue.getJob(jobId);
+      if (job) {
+        await job.remove();
+        cancelled += 1;
+      }
     }
   }
   return cancelled;
@@ -74,7 +80,12 @@ export async function runUniboxPollCycle(options: {
               }
             }
 
-            const bounce = parseBounceMessage({ from, subject, bodyText });
+            const bounce = parseBounceMessage({
+              from,
+              subject,
+              bodyText,
+              excludeEmail: mailbox.email,
+            });
             if (bounce.isBounce && bounce.bouncedRecipient) {
               const bouncedLead = await prisma.lead.findFirst({
                 where: {
@@ -156,12 +167,28 @@ export async function runUniboxPollCycle(options: {
                   campaignMailboxes: { some: { mailboxId: mailbox.id } },
                 },
               },
+              include: {
+                campaign: {
+                  select: {
+                    stopOnReply: true,
+                    steps: { select: { stepOrder: true } },
+                  },
+                },
+              },
               orderBy: { updatedAt: 'desc' },
             });
 
             if (lead) {
               const sentiment = classifyReplySentiment(subject, bodyText);
-              const nextStatus = sentiment === 'UNSUBSCRIBE' ? 'UNSUBSCRIBED' : 'REPLIED';
+              const shouldStop =
+                sentiment !== 'OUT_OF_OFFICE' &&
+                (sentiment === 'UNSUBSCRIBE' || lead.campaign.stopOnReply);
+              const nextStatus =
+                sentiment === 'UNSUBSCRIBE'
+                  ? 'UNSUBSCRIBED'
+                  : shouldStop
+                    ? 'REPLIED'
+                    : lead.status;
 
               await prisma.lead.update({
                 where: { id: lead.id },
@@ -169,7 +196,7 @@ export async function runUniboxPollCycle(options: {
                   status: nextStatus,
                   sentiment,
                   repliedAt: new Date(),
-                  nextSendAt: null,
+                  ...(shouldStop ? { nextSendAt: null } : {}),
                 },
               });
 
@@ -206,11 +233,12 @@ export async function runUniboxPollCycle(options: {
                 },
               });
 
-              if (options.campaignQueue) {
+              if (shouldStop && options.campaignQueue) {
                 await cancelPendingFollowUps(
                   options.campaignQueue,
                   lead.campaignId,
                   lead.id,
+                  lead.campaign.steps.map((s) => s.stepOrder),
                 );
               }
 

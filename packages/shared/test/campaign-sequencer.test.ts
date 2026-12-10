@@ -30,6 +30,14 @@ describe('Campaign Sequencer (Spintax, Spam Linter, Rotation, Jitter)', () => {
       hashRenderedContent('Subj', rendered2),
     );
     expect(resolveSpintax('{A|B}', () => 0)).toBe('A');
+
+    // Lead variable containing braces must not be treated as Spintax
+    const safeRendered = renderTemplate(
+      '{Hi|Hello} {{firstName}}, {check|see} {{company}}',
+      { firstName: 'Sam', company: '{Acme|Beta}' },
+      () => 0,
+    );
+    expect(safeRendered).toBe('Hi Sam, check {Acme|Beta}');
   });
 
   it('lints email copy for spam triggers, ALL CAPS, excessive links, and missing List-Unsubscribe', () => {

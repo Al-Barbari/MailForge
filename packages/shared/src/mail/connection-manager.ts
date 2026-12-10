@@ -195,14 +195,17 @@ export class MailConnectionManager {
     }
 
     try {
-      const from = mailbox.displayName
-        ? `"${mailbox.displayName.replace(/"/g, '')}" <${mailbox.email}>`
+      const safeDisplayName = mailbox.displayName
+        ? mailbox.displayName.replace(/[\r\n"]+/g, '').trim()
+        : '';
+      const from = safeDisplayName
+        ? `"${safeDisplayName}" <${mailbox.email}>`
         : mailbox.email;
 
       return await transport.sendMail({
         from,
         to: input.to,
-        subject: input.subject,
+        subject: input.subject.replace(/[\r\n]+/g, ' ').trim(),
         text: input.text,
         html: input.html,
         inReplyTo: input.inReplyTo,

@@ -32,14 +32,30 @@ export function calculateNextWarmupLimit(
   return Math.min(maxCap, currentLimit + Math.max(1, dailyIncrement));
 }
 
+function shuffleArray<T>(items: T[], randomFn: () => number): T[] {
+  const copy = [...items];
+  for (let i = copy.length - 1; i > 0; i--) {
+    const j = Math.floor(randomFn() * (i + 1));
+    [copy[i], copy[j]] = [copy[j], copy[i]];
+  }
+  return copy;
+}
+
 export function selectWarmupPeers<T extends WarmupPeer>(
   sender: T,
   pool: T[],
   count: number,
+  randomFn: () => number = Math.random,
 ): T[] {
   const candidates = pool.filter((m) => m.id !== sender.id);
-  const crossDomain = candidates.filter((m) => m.domain !== sender.domain);
-  const sameDomain = candidates.filter((m) => m.domain === sender.domain);
+  const crossDomain = shuffleArray(
+    candidates.filter((m) => m.domain !== sender.domain),
+    randomFn,
+  );
+  const sameDomain = shuffleArray(
+    candidates.filter((m) => m.domain === sender.domain),
+    randomFn,
+  );
   return [...crossDomain, ...sameDomain].slice(0, Math.max(0, count));
 }
 
