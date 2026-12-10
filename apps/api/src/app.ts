@@ -527,5 +527,103 @@ export function buildApiServer(options: ApiServerOptions = {}): FastifyInstance 
     }
   });
 
+  // =========================================================================
+  // Unified Inbox (Unibox)
+  // =========================================================================
+
+  app.get('/api/unibox/threads', async (request) => {
+    const query = request.query as { sentiment?: string };
+    const leads = await prisma.lead.findMany({
+      where: {
+        status: { in: ['REPLIED', 'UNSUBSCRIBED', 'BOUNCED'] },
+        ...(query.sentiment ? { sentiment: query.sentiment as never } : {}),
+      },
+      include: {
+        campaign: { select: { id: true, name: true } },
+        emailLogs: { orderBy: { createdAt: 'asc' } },
+      },
+      orderBy: { updatedAt: 'desc' },
+      take: 100,
+    });
+    return leads;
+  });
+
+  app.post('/api/unibox/threads/:leadId/reply', async (request, reply) => {
+    const { leadId } = request.params as { leadId: string };
+    const schema = z.object({
+      mailboxId: z.string().min(1),
+      subject: z.string().min(1),
+      bodyText: z.string().min(1),
+    });
+    const parsed = schema.safeParse(request.body);
+    if (!parsed.success) {
+      return reply.status(400).send({ error: 'Validation failed', details: parsed.error.flatten() });
+    }
+
+    const [lead, mailbox] = await Promise.all([
+      prisma.lead.findUnique({
+        where: { id: leadId },
+        include: { emailLogs: { orderBy: { createdAt: 'desc' }, take: 1 } },
+      }),
+      prisma.mailbox.findUnique({ where: { id: parsed.data.mailboxId } }),
+    ]);
+
+    if (!lead || !mailbox) {
+      return reply.status(404).send({ error: 'Lead or Mailbox not found' });
+    }
+
+    const lastMessageId = lead.emailLogs[0]?.messageId ?? undefined;
+    const info = await mailManager.sendMail(mailbox, {
+      to: lead.email,
+      subject: /^re:/i.test(parsed.data.subject)
+        ? parsed.data.subject
+        : `Re: ${parsed.data.subject}`,
+      text: parsed.data.bodyText,
+      inReplyTo: lastMessageId,
+      references: lastMessageId,
+    });
+
+    const log = await prisma.emailLog.create({
+      data: {
+        campaignId: lead.campaignId,
+        leadId: lead.id,
+        mailboxId: mailbox.id,
+        messageId: info.messageId,
+        inReplyTo: lastMessageId,
+        references: lastMessageId,
+        direction: 'OUTBOUND',
+        subject: parsed.data.subject,
+        bodyText: parsed.data.bodyText,
+        status: 'SENT',
+        sentAt: new Date(),
+      },
+    });
+
+    return reply.status(201).send(log);
+  });
+
+  app.patch('/api/unibox/leads/:leadId/sentiment', async (request, reply) => {
+    const { leadId } = request.params as { leadId: string };
+    const schema = z.object({
+      sentiment: z.enum([
+        'INTERESTED',
+        'NOT_INTERESTED',
+        'OUT_OF_OFFICE',
+        'UNSUBSCRIBE',
+        'NEUTRAL',
+      ]),
+    });
+    const parsed = schema.safeParse(request.body);
+    if (!parsed.success) {
+      return reply.status(400).send({ error: 'Validation failed', details: parsed.error.flatten() });
+    }
+
+    const updated = await prisma.lead.update({
+      where: { id: leadId },
+      data: { sentiment: parsed.data.sentiment },
+    });
+    return reply.status(200).send(updated);
+  });
+
   return app;
 }

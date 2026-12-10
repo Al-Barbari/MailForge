@@ -9,6 +9,7 @@ import {
   processCampaignSendJob,
   type CampaignSendJobData,
 } from './workers/campaign-sender.worker.js';
+import { runUniboxPollCycle } from './workers/unibox-watcher.worker.js';
 
 export async function startWorkers() {
   const connection = createRedisConnection();
@@ -19,6 +20,7 @@ export async function startWorkers() {
   const campaignSendQueue = new Queue<CampaignSendJobData>(QUEUE_NAMES.CAMPAIGN_SEND, {
     connection,
   });
+  const uniboxPollQueue = new Queue(QUEUE_NAMES.UNIBOX_POLL, { connection });
 
   const pollIntervalMs = Number(process.env.WARMUP_POLL_INTERVAL_MS ?? 720_000);
 
@@ -38,6 +40,12 @@ export async function startWorkers() {
     'warmup-daily-reset',
     { pattern: '5 0 * * *' },
     { name: 'warmup-daily-reset' },
+  );
+
+  await uniboxPollQueue.upsertJobScheduler(
+    'unibox-poll-tick',
+    { every: 120_000 }, // every 2 minutes
+    { name: 'unibox-poll-tick' },
   );
 
   const sendWorker = new Worker(
@@ -67,12 +75,18 @@ export async function startWorkers() {
     { connection, concurrency: 5 },
   );
 
-  console.log('[MailForge Worker] Warmup & Campaign workers registered and listening.');
+  const uniboxWorker = new Worker(
+    QUEUE_NAMES.UNIBOX_POLL,
+    async () => runUniboxPollCycle({ campaignQueue: campaignSendQueue }),
+    { connection },
+  );
+
+  console.log('[MailForge Worker] Warmup, Campaign & Unibox workers registered.');
 
   return {
     connection,
-    queues: [warmupSendQueue, warmupPollQueue, warmupResetQueue, campaignSendQueue],
-    workers: [sendWorker, pollWorker, resetWorker, campaignWorker],
+    queues: [warmupSendQueue, warmupPollQueue, warmupResetQueue, campaignSendQueue, uniboxPollQueue],
+    workers: [sendWorker, pollWorker, resetWorker, campaignWorker, uniboxWorker],
   };
 }
 

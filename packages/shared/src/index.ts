@@ -8,3 +8,5 @@ export * from './leads/hygiene.js';
 export * from './campaign/spintax.js';
 export * from './campaign/spam-linter.js';
 export * from './campaign/scheduler.js';
+export * from './mail/bounce-parser.js';
+export * from './mail/sentiment.js';
